@@ -74,7 +74,7 @@ Main aggregation class:
 
 #### 4. Telegram Bot
 - User command processing
-- Daily automatic mailing (09:00 GMT+6)
+- Daily automatic mailing (09:00 GMT+5)
 - Message formatting with HTML markup
 
 ## 🔧 Technical implementation
