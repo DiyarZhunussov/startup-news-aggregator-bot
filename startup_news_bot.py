@@ -15,6 +15,27 @@ import feedparser
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
+# For Fake HTTP Server
+import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
+import os
+
+# Fake HTTP server for Render (keeps Web Service alive)
+class RenderPingHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+def run_http_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), RenderPingHandler)
+    server.serve_forever()
+
+# Start HTTP server in background thread
+threading.Thread(target=run_http_server, daemon=True).start()
+
+
 # Logging settings
 logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
