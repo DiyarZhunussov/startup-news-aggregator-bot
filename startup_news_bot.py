@@ -1,58 +1,43 @@
 import asyncio
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import List, Dict, Set
 import json
+import os
 from pathlib import Path
 
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
-from telegram.request import HTTPXRequest
-from telegram.error import TimedOut
 import aiohttp
 from bs4 import BeautifulSoup
 import feedparser
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-# For Fake HTTP Server
-import threading
-from http.server import HTTPServer, BaseHTTPRequestHandler
-import os
+# For webhook server
+from aiohttp import web
 
-# Fake HTTP server for Render (keeps Web Service alive)
-class RenderPingHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"OK")
-
-def run_http_server():
-    port = int(os.environ.get("PORT", 10000))
-    server = HTTPServer(("0.0.0.0", port), RenderPingHandler)
-    server.serve_forever()
-
-# Start HTTP server in background thread
-threading.Thread(target=run_http_server, daemon=True).start()
-
-
-# Logging settings
+# Настройка логирования
 logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     level=logging.INFO
 )
 logger = logging.getLogger(__name__)
 
-# Bot token
-TOKEN = "YOUR_TOKEN"
+# Токен бота из переменных окружения
+TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', 'YOUR_TOKEN')
 
-# File for storing processed news
-# The file will be in the same folder as startup_news_bot.py.
+# Webhook settings для Render
+WEBHOOK_ENABLED = os.getenv('WEBHOOK_ENABLED', 'true').lower() == 'true'
+RENDER_EXTERNAL_URL = os.getenv('RENDER_EXTERNAL_URL', '')  # Ваш URL на Render
+PORT = int(os.getenv('PORT', 10000))
+
+# Файл для хранения обработанных новостей
 STORAGE_FILE = Path("processed_news.json")
 
 
 class NewsItem:
-    """Class for presenting news"""
+    """Класс для представления новости"""
     def __init__(self, title: str, url: str, description: str, pub_date: datetime, source: str):
         self.title = title
         self.url = url
@@ -81,81 +66,76 @@ class NewsItem:
 
 
 class NewsStorage:
-    """Class for storing and managing processed news"""
+    """Класс для хранения и управления обработанными новостями"""
     def __init__(self, storage_file: Path):
         self.storage_file = storage_file
         self.processed_urls: Set[str] = set()
         self.load()
     
     def load(self):
-        """Loading processed URLs from a file"""
+        """Загрузка обработанных URL из файла"""
         if self.storage_file.exists():
             try:
                 with open(self.storage_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
                     self.processed_urls = set(data.get('processed_urls', []))
-                logger.info(f"Uploaded {len(self.processed_urls)} processed URLs")
+                logger.info(f"Загружено {len(self.processed_urls)} обработанных URL")
             except Exception as e:
-                logger.error(f"Error loading repository: {e}")
+                logger.error(f"Ошибка при загрузке хранилища: {e}")
                 self.processed_urls = set()
     
     def save(self):
-        """Saving processed URLs to a file"""
+        """Сохранение обработанных URL в файл"""
         try:
             with open(self.storage_file, 'w', encoding='utf-8') as f:
                 json.dump({'processed_urls': list(self.processed_urls)}, f, ensure_ascii=False, indent=2)
-            logger.info(f"Saved {len(self.processed_urls)} processed URL")
+            logger.info(f"Сохранено {len(self.processed_urls)} обработанных URL")
         except Exception as e:
-            logger.error(f"Error saving repository: {e}")
+            logger.error(f"Ошибка при сохранении хранилища: {e}")
     
     def is_processed(self, url: str) -> bool:
-        """Checking if the news has already been processed"""
+        """Проверка, была ли новость уже обработана"""
         return url in self.processed_urls
     
     def add_processed(self, url: str):
-        """Adding a URL to the list of processed ones"""
+        """Добавление URL в список обработанных"""
         self.processed_urls.add(url)
         self.save()
-    
-    def cleanup_old(self, days: int = 30):
-        """Cleaning up old records (optional, for optimization)"""
-        # You can add logic to remove old URLs
-        pass
 
 
 class NewsParser:
-    """News parser base class"""
+    """Базовый класс парсера новостей"""
     def __init__(self, storage: NewsStorage):
         self.storage = storage
         self.session = None
     
     async def init_session(self):
-        """Initializing an HTTP session"""
+        """Инициализация HTTP сессии"""
         if self.session is None:
             self.session = aiohttp.ClientSession(
                 headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
             )
     
     async def close_session(self):
-        """Closing an HTTP session"""
+        """Закрытие HTTP сессии"""
         if self.session:
             await self.session.close()
             self.session = None
     
     async def fetch_page(self, url: str) -> str:
-        """Getting an HTML page"""
+        """Получение HTML страницы"""
         await self.init_session()
         try:
-            async with self.session.get(url, timeout=60) as response:
+            async with self.session.get(url, timeout=30) as response:
                 if response.status == 200:
                     return await response.text()
-                logger.warning(f"Status {response.status} for {url}")
+                logger.warning(f"Статус {response.status} для {url}")
         except Exception as e:
-            logger.error(f"Error loading {url}: {e}")
+            logger.error(f"Ошибка при загрузке {url}: {e}")
         return ""
     
     async def parse_generic_site(self, url: str, source_name: str) -> List[NewsItem]:
-        """A general parser for websites with a standard structure"""
+        """Общий парсер для сайтов со стандартной структурой"""
         news_items = []
         html = await self.fetch_page(url)
         if not html:
@@ -163,7 +143,6 @@ class NewsParser:
         
         soup = BeautifulSoup(html, 'html.parser')
         
-        # Search articles using various selectors
         article_selectors = [
             'article',
             '.post',
@@ -180,16 +159,14 @@ class NewsParser:
             if articles:
                 break
         
-        for article in articles[:15]:  # Limiting the amount to be processed
+        for article in articles[:15]:
             try:
-                # Search for a title
                 title_elem = article.find(['h1', 'h2', 'h3', 'h4'])
                 if not title_elem:
                     continue
                 
                 title = title_elem.get_text(strip=True)
                 
-                # Search for a link
                 link_elem = article.find('a', href=True)
                 if not link_elem:
                     link_elem = title_elem.find_parent('a', href=True)
@@ -201,42 +178,31 @@ class NewsParser:
                     from urllib.parse import urljoin
                     article_url = urljoin(url, article_url)
                 
-                # Checking for duplicates
                 if self.storage.is_processed(article_url):
                     continue
                 
-                # Search for description
                 desc_elem = article.find(['p', '.excerpt', '.description', '[class*="excerpt"]'])
                 description = desc_elem.get_text(strip=True) if desc_elem else title
                 
-                # Publication date (default - current)
                 pub_date = datetime.now()
-                date_elem = article.find(['time', '.date', '[class*="date"]'])
-                if date_elem:
-                    try:
-                        date_str = date_elem.get('datetime', date_elem.get_text(strip=True))
-                        # Simple date handling (can be improved)
-                        pub_date = datetime.now()
-                    except:
-                        pass
                 
                 news_item = NewsItem(
                     title=title,
                     url=article_url,
-                    description=description[:300],  # Ограничиваем длину
+                    description=description[:300],
                     pub_date=pub_date,
                     source=source_name
                 )
                 news_items.append(news_item)
                 
             except Exception as e:
-                logger.error(f"Error parsing article with {source_name}: {e}")
+                logger.error(f"Ошибка при парсинге статьи с {source_name}: {e}")
                 continue
         
         return news_items
     
     async def parse_rss_feed(self, feed_url: str, source_name: str) -> List[NewsItem]:
-        """RSS feed parsing"""
+        """Парсинг RSS ленты"""
         news_items = []
         try:
             html = await self.fetch_page(feed_url)
@@ -251,11 +217,9 @@ class NewsParser:
                     title = entry.get('title', '')
                     description = entry.get('summary', entry.get('description', ''))
                     
-                    # Removing HTML tags from the description
                     soup = BeautifulSoup(description, 'html.parser')
                     description = soup.get_text(strip=True)[:300]
                     
-                    # Date parsing
                     pub_date = datetime.now()
                     if hasattr(entry, 'published_parsed') and entry.published_parsed:
                         from time import mktime
@@ -270,22 +234,21 @@ class NewsParser:
                     )
                     news_items.append(news_item)
                 except Exception as e:
-                    logger.error(f"Error parsing RSS element: {e}")
+                    logger.error(f"Ошибка при парсинге RSS элемента: {e}")
                     continue
                     
         except Exception as e:
-            logger.error(f"Error parsing RSS {feed_url}: {e}")
+            logger.error(f"Ошибка при парсинге RSS {feed_url}: {e}")
         
         return news_items
 
 
 class NewsAggregator:
-    """Main class for news aggregation"""
+    """Главный класс для агрегации новостей"""
     def __init__(self):
         self.storage = NewsStorage(STORAGE_FILE)
         self.parser = NewsParser(self.storage)
         
-        # List of sources
         self.sources = [
             ('https://digitalbusiness.kz', 'DigitalBusiness.kz'),
             ('https://er10.kz', 'ER10.kz'),
@@ -303,13 +266,12 @@ class NewsAggregator:
         ]
     
     async def collect_news(self) -> List[NewsItem]:
-        """Collecting news from all sources"""
+        """Сбор новостей со всех источников"""
         all_news = []
         
         for url, source_name in self.sources:
             logger.info(f"Парсинг {source_name}...")
             try:
-                # Let's try RSS
                 rss_urls = [
                     f"{url}/feed",
                     f"{url}/rss",
@@ -323,7 +285,6 @@ class NewsAggregator:
                     if news:
                         break
                 
-                # If RSS doesn't work, parse HTML
                 if not news:
                     news = await self.parser.parse_generic_site(url, source_name)
                 
@@ -337,8 +298,7 @@ class NewsAggregator:
         return all_news
     
     def filter_top_news(self, news_items: List[NewsItem], count: int = 5) -> List[NewsItem]:
-        """Filtering and selecting top news"""
-        # Keywords for prioritization
+        """Фильтрация и отбор топ-новостей"""
         priority_keywords = [
             'инвестиц', 'раунд', 'финансирован', 'стартап', 'запуск',
             'технолог', 'прорыв', 'экзит', 'IPO', 'венчур', 'фонд',
@@ -346,24 +306,20 @@ class NewsAggregator:
             'million', 'billion', 'acquired', 'acquisition'
         ]
         
-        # Calculating priority
         for item in news_items:
             score = 0
             text = (item.title + ' ' + item.description).lower()
             
-            # Keyword Priority
             for keyword in priority_keywords:
                 if keyword in text:
                     score += 10
             
-            # Freshness priority (last 24 hours - more points)
             hours_old = (datetime.now() - item.pub_date).total_seconds() / 3600
             if hours_old < 24:
                 score += 20 - hours_old
             
             item.priority_score = score
         
-        # Sort by priority and date
         sorted_news = sorted(
             news_items,
             key=lambda x: (getattr(x, 'priority_score', 0), x.pub_date),
@@ -373,28 +329,23 @@ class NewsAggregator:
         return sorted_news[:count]
     
     async def get_top_news(self, count: int = 5) -> List[NewsItem]:
-        """Receiving top news"""
+        """Получение топ-новостей"""
         all_news = await self.collect_news()
-        
-        # Filtering new (raw) news
         new_news = [n for n in all_news if not self.storage.is_processed(n.url)]
-        
-        # Receiving top news
         top_news = self.filter_top_news(new_news, count)
         
-        # Marking as processed
         for news in top_news:
             self.storage.add_processed(news.url)
         
         return top_news
     
     async def cleanup(self):
-        """Resource cleaning"""
+        """Очистка ресурсов"""
         await self.parser.close_session()
 
 
 def format_news_message(news_items: List[NewsItem]) -> str:
-    """Formatting news for sending to Telegram"""
+    """Форматирование новостей для отправки в Telegram"""
     if not news_items:
         return "📭 На данный момент новых новостей не найдено."
     
@@ -411,13 +362,15 @@ def format_news_message(news_items: List[NewsItem]) -> str:
     return message
 
 
-# Global aggregator instance
+# Глобальные переменные
 aggregator = NewsAggregator()
-chat_ids: Set[int] = set()  # Storage of chat IDs for mailing
+chat_ids: Set[int] = set()
+application = None
+scheduler = None
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/start command handler"""
+    """Обработчик команды /start"""
     chat_id = update.effective_chat.id
     chat_ids.add(chat_id)
     
@@ -435,30 +388,28 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def now_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/now command handler"""
+    """Обработчик команды /now"""
     await update.message.reply_text("🔄 Собираю свежие новости, подождите...")
     
     try:
         top_news = await aggregator.get_top_news(5)
         message = format_news_message(top_news)
         await update.message.reply_text(message, parse_mode='HTML', disable_web_page_preview=True)
-    except telegram.error.TimedOut:
-        await update.message.reply_text("❌ Telegram медленно отвечает. Попробуйте ещё раз через 1–2 минуты.")
     except Exception as e:
-        logger.error(f"Ошибка в /now: {e}", exc_info=True)
-        await update.message.reply_text("❌ Произошла ошибка при сборе новостей. Попробуйте позже."
+        logger.error(f"Ошибка при получении новостей: {e}")
+        await update.message.reply_text(
+            "❌ Произошла ошибка при сборе новостей. Попробуйте позже."
         )
 
 
 async def send_daily_digest(context: ContextTypes.DEFAULT_TYPE):
-    """Sending a daily digest"""
-    logger.info("The beginning of the formation of the daily digest")
+    """Отправка ежедневного дайджеста"""
+    logger.info("Начало формирования ежедневного дайджеста")
     
     try:
         top_news = await aggregator.get_top_news(5)
         message = format_news_message(top_news)
         
-        # Sending to all subscribers
         for chat_id in chat_ids:
             try:
                 await context.bot.send_message(
@@ -467,68 +418,115 @@ async def send_daily_digest(context: ContextTypes.DEFAULT_TYPE):
                     parse_mode='HTML',
                     disable_web_page_preview=True
                 )
-                logger.info(f"The digest has been sent to the chat {chat_id}")
+                logger.info(f"Дайджест отправлен в чат {chat_id}")
             except Exception as e:
-                logger.error(f"Error sending to chat {chat_id}: {e}")
+                logger.error(f"Ошибка при отправке в чат {chat_id}: {e}")
     
     except Exception as e:
-        logger.error(f"Error generating digest: {e}")
+        logger.error(f"Ошибка при формировании дайджеста: {e}")
 
 
+# Webhook handler для Render
+async def webhook_handler(request):
+    """Обработка входящих webhook запросов от Telegram"""
+    try:
+        data = await request.json()
+        update = Update.de_json(data, application.bot)
+        await application.process_update(update)
+        return web.Response(text="OK")
+    except Exception as e:
+        logger.error(f"Ошибка в webhook: {e}")
+        return web.Response(status=500)
 
-async def main_async():
-    """Asynchronous main function"""
-    request = HTTPXRequest(
-        connect_timeout=45.0,     # connecting
-        read_timeout=120.0,       # reading the answer (2 minutes)
-        write_timeout=120.0,      # sending a message
-        pool_timeout=120.0,
-    )
+
+async def health_check(request):
+    """Health check для Render (не дает засыпать)"""
+    return web.Response(text="Bot is running!")
+
+
+def main():
+    """Главная функция запуска бота"""
+    global application, scheduler
     
-    application = Application.builder()\
-        .token(TOKEN)\
-        .request(request)\
-        .build()
-        
+    # Создание приложения
+    application = Application.builder().token(TOKEN).build()
+    
+    # Регистрация обработчиков команд
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("now", now_command))
     
-    # Scheduler
-    scheduler = AsyncIOScheduler()
-    scheduler.add_job(
-        send_daily_digest,
-        trigger=CronTrigger(hour=9, minute=0, timezone='Asia/Almaty'),
-        args=[application],
-        id='daily_digest'
-    )
-    
-    # We launch the scheduler (now the event loop already exists)
-    scheduler.start()
-    logger.info("The scheduler has been launched.")
-    
-    logger.info("The bot is launched!")
-    
-    # Starting polling
-    await application.initialize()
-    await application.start()
-    await application.updater.start_polling(
-        allowed_updates=Update.ALL_TYPES,
-        drop_pending_updates=True
-    )
-    
-    # Keeping the bot alive
-    await asyncio.Event().wait()  # or any other way to keep the loop alive
+    if WEBHOOK_ENABLED and RENDER_EXTERNAL_URL:
+        # Режим WEBHOOK для Render
+        logger.info(f"Запуск в режиме WEBHOOK на порту {PORT}")
+        logger.info(f"URL: {RENDER_EXTERNAL_URL}")
+        
+        # Создаем aiohttp приложение
+        app = web.Application()
+        app.router.add_post(f'/webhook/{TOKEN}', webhook_handler)
+        app.router.add_get('/health', health_check)
+        app.router.add_get('/', health_check)
+        
+        async def startup(app_context):
+            """Запуск при старте сервера"""
+            global scheduler
+            
+            # Инициализация бота
+            await application.initialize()
+            await application.start()
+            
+            # Устанавливаем webhook
+            webhook_url = f"{RENDER_EXTERNAL_URL}/webhook/{TOKEN}"
+            await application.bot.set_webhook(url=webhook_url)
+            logger.info(f"Webhook установлен: {webhook_url}")
+            
+            # ВАЖНО: Планировщик запускаем ТОЛЬКО после того как event loop уже работает
+            scheduler = AsyncIOScheduler()
+            scheduler.add_job(
+                send_daily_digest,
+                trigger=CronTrigger(hour=9, minute=0, timezone='Asia/Almaty'),
+                args=[application],
+                id='daily_digest'
+            )
+            scheduler.start()
+            logger.info("Планировщик запущен")
+        
+        async def cleanup(app_context):
+            """Очистка при остановке"""
+            if scheduler and scheduler.running:
+                scheduler.shutdown()
+            await application.stop()
+            await application.shutdown()
+            await aggregator.cleanup()
+        
+        app.on_startup.append(startup)
+        app.on_cleanup.append(cleanup)
+        
+        # Запуск web сервера
+        web.run_app(app, host='0.0.0.0', port=PORT)
+        
+    else:
+        # Режим POLLING для локального запуска
+        logger.info("Запуск в режиме POLLING (локальный)")
+        
+        # Для polling планировщик тоже нужно запускать правильно
+        scheduler = AsyncIOScheduler()
+        scheduler.add_job(
+            send_daily_digest,
+            trigger=CronTrigger(hour=9, minute=0, timezone='Asia/Almaty'),
+            args=[application],
+            id='daily_digest'
+        )
+        scheduler.start()
+        logger.info("Планировщик запущен")
+        
+        # Запуск polling (он сам создаст event loop)
+        application.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == '__main__':
     try:
-        asyncio.run(main_async())
+        main()
     except KeyboardInterrupt:
-        logger.info("The bot was stopped by the user")
+        logger.info("Бот остановлен пользователем")
     except Exception as e:
-        logger.error(f"Critical error: {e}")
-    finally:
-        # Important: Stopping the scheduler and cleanup
-        if 'scheduler' in locals() and scheduler.running:
-            scheduler.shutdown(wait=False)
-        asyncio.run(aggregator.cleanup())
+        logger.error(f"Критическая ошибка: {e}", exc_info=True)
